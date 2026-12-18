@@ -21,6 +21,9 @@ type Report struct {
 	Stats       scan.Stats
 	Findings    []*scan.Finding
 	Hidden      int // findings below --min-confidence
+	Ignored     int // findings matched by ignore rules
+	// New holds the keys of findings absent from the baseline; nil without --baseline.
+	New map[scan.Key]bool
 }
 
 // JSON shape, stable for CI and dashboards.
@@ -37,6 +40,7 @@ type jsonFinding struct {
 	LastSeen       string   `json:"last_seen,omitempty"`
 	Sample         string   `json:"masked_sample"`
 	Sources        []string `json:"sources"`
+	New            *bool    `json:"new,omitempty"`
 }
 
 type jsonReport struct {
@@ -48,6 +52,8 @@ type jsonReport struct {
 	Rejected    map[string]int64 `json:"rejected_by_validation"`
 	Summary     map[string]int64 `json:"distinct_by_type"`
 	Hidden      int              `json:"hidden_low_confidence"`
+	Ignored     int              `json:"ignored"`
+	NewCount    *int             `json:"new_since_baseline,omitempty"`
 	Findings    []jsonFinding    `json:"findings"`
 }
 
@@ -60,6 +66,7 @@ func WriteJSON(w io.Writer, r Report) error {
 		Bytes:       r.Stats.Bytes,
 		Sources:     r.Stats.Sources,
 		Hidden:      r.Hidden,
+		Ignored:     r.Ignored,
 		Rejected:    map[string]int64{},
 		Summary:     map[string]int64{},
 		Findings:    []jsonFinding{},
@@ -67,15 +74,28 @@ func WriteJSON(w io.Writer, r Report) error {
 	for t, n := range r.Stats.Rejected {
 		out.Rejected[string(t)] = n
 	}
+	newCount := 0
 	for _, f := range r.Findings {
 		out.Summary[string(f.Type)] += int64(f.Distinct())
+		var isNew *bool
+		if r.New != nil {
+			v := r.New[f.Key]
+			isNew = &v
+			if v {
+				newCount++
+			}
+		}
 		out.Findings = append(out.Findings, jsonFinding{
+			New:     isNew,
 			Service: f.Service, Field: f.Field, Type: string(f.Type),
 			Severity: f.Severity.String(), Confidence: f.Confidence.String(),
 			Hits: f.Hits, Distinct: f.Distinct(), DistinctCapped: f.DistinctCapped,
 			FirstSeen: fmtTime(f.First, time.RFC3339), LastSeen: fmtTime(f.Last, time.RFC3339),
 			Sample: f.Sample, Sources: f.Sources(),
 		})
+	}
+	if r.New != nil {
+		out.NewCount = &newCount
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -108,7 +128,17 @@ func WriteText(w io.Writer, r Report, color bool) {
 			parts = append(parts, fmt.Sprintf("%s %s", num(int64(people[t])), t))
 		}
 	}
-	fmt.Fprintf(w, "%s distinct values\n\n", strings.Join(parts, " · "))
+	fmt.Fprintf(w, "%s distinct values\n", strings.Join(parts, " · "))
+	if r.New != nil {
+		n := 0
+		for _, f := range r.Findings {
+			if r.New[f.Key] {
+				n++
+			}
+		}
+		fmt.Fprintf(w, "%s%d new since baseline%s\n", c.bold, n, c.reset)
+	}
+	fmt.Fprintln(w)
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, c.pad+"SEVERITY"+c.reset+"\tSERVICE\tFIELD\tTYPE\tHITS\tDISTINCT\tCONF\tFIRST SEEN\tLAST SEEN\tSAMPLE")
@@ -118,13 +148,16 @@ func WriteText(w io.Writer, r Report, color bool) {
 		if f.DistinctCapped {
 			distinct += "+"
 		}
+		if r.New != nil && r.New[f.Key] {
+			sev += " NEW"
+		}
 		fmt.Fprintf(tw, "%s%s%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			c.sev(f.Severity), sev, c.reset, f.Service, f.Field, f.Type, num(f.Hits), distinct,
 			f.Confidence, fmtTime(f.First, "2006-01-02"), fmtTime(f.Last, "2006-01-02"), f.Sample)
 	}
 	tw.Flush()
 	writeRejected(w, r, c)
-	fmt.Fprintf(w, "\n%sNext:%s generate pipeline redaction rules for exactly these leaks with %s--rules otel%s or %s--rules vector%s.\n",
+	fmt.Fprintf(w, "\n%sNext:%s generate redaction rules for exactly these leaks with %s--rules otel|vector|logstash|python%s, or a shareable report with %s--format html --out report.html%s.\n",
 		c.bold, c.reset, c.bold, c.reset, c.bold, c.reset)
 }
 
@@ -143,6 +176,9 @@ func writeRejected(w io.Writer, r Report, c colors) {
 	if len(parts) > 0 {
 		fmt.Fprintf(w, "\n%sFiltered out by checksum / issuer / allow-list validation: %s%s\n", c.dim, strings.Join(parts, " · "), c.reset)
 	}
+	if r.Ignored > 0 {
+		fmt.Fprintf(w, "%sIgnored: %d finding(s) matched your ignore rules.%s\n", c.dim, r.Ignored, c.reset)
+	}
 	if r.Hidden > 0 {
 		fmt.Fprintf(w, "%sHidden: %d low-confidence finding(s) that look like IDs (request_id, trace, URL paths). Show with --min-confidence low.%s\n", c.dim, r.Hidden, c.reset)
 	}
@@ -160,9 +196,16 @@ func WriteMarkdown(w io.Writer, r Report) {
 	fmt.Fprintln(w, "| Severity | Service | Field | Type | Hits | Distinct | Confidence | First seen | Last seen | Masked sample |")
 	fmt.Fprintln(w, "|---|---|---|---|---:|---:|---|---|---|---|")
 	for _, f := range r.Findings {
+		sev := f.Severity.String()
+		if r.New != nil && r.New[f.Key] {
+			sev += " **NEW**"
+		}
 		fmt.Fprintf(w, "| %s | %s | `%s` | %s | %s | %s | %s | %s | %s | `%s` |\n",
-			f.Severity, f.Service, f.Field, f.Type, num(f.Hits), num(int64(f.Distinct())), f.Confidence,
+			sev, f.Service, f.Field, f.Type, num(f.Hits), num(int64(f.Distinct())), f.Confidence,
 			fmtTime(f.First, "2006-01-02"), fmtTime(f.Last, "2006-01-02"), f.Sample)
+	}
+	if r.Ignored > 0 || r.Hidden > 0 {
+		fmt.Fprintf(w, "\n%d finding(s) ignored by rules, %d low-confidence finding(s) hidden.\n", r.Ignored, r.Hidden)
 	}
 	fmt.Fprintln(w, "\nValues are masked; logleak never writes raw personal data to its output.")
 }
