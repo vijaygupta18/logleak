@@ -22,7 +22,8 @@ type Pattern struct {
 }
 
 // valuePatterns, in the order they must be applied: emails before UPI IDs,
-// cards before Aadhaar before phones.
+// cards (13-19 digits) before phones before Aadhaar, so "+919845012345" is
+// masked as a phone rather than as a 12-digit Aadhaar.
 func valuePatterns() []Pattern {
 	handles := make([]string, 0, len(detect.UPIHandles))
 	for h := range detect.UPIHandles {
@@ -36,8 +37,8 @@ func valuePatterns() []Pattern {
 		{detect.PAN, `\b[A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z]\b`, "[PAN]"},
 		{detect.DrivingLicence, `\b[A-Z]{2}[0-9]{2}[ -]?(?:19|20)[0-9]{2}[0-9]{7}\b`, "[DL]"},
 		{detect.Card, `\b[0-9](?:[ -]?[0-9]){8,14}[ -]?([0-9]{4})\b`, "XXXX-XXXX-XXXX-$1"},
-		{detect.Aadhaar, `\b[2-9][0-9]{3}[ -]?[0-9]{4}[ -]?([0-9]{4})\b`, "XXXX-XXXX-$1"},
 		{detect.Phone, `(?:\+91[ -]?|\b(?:91|0)?)[6-9][0-9]{4}[ -]?[0-9]([0-9]{4})\b`, "XXXXXX$1"},
+		{detect.Aadhaar, `\b[2-9][0-9]{3}[ -]?[0-9]{4}[ -]?([0-9]{4})\b`, "XXXX-XXXX-$1"},
 		{detect.IPAddress, `\b([0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}\b`, "$1.x.x"},
 	}
 }

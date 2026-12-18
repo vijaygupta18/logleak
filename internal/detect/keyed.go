@@ -227,3 +227,12 @@ func parentSegment(field string) string {
 	}
 	return lastSegment(strings.TrimSuffix(field[:i], "[]"))
 }
+
+// SensitiveKey reports whether a field or attribute key (snake, kebab or
+// camel case) names a keyed type such as a name, CVV or date of birth.
+func SensitiveKey(key string) (Type, bool) {
+	if kt := keyedFor(strings.ReplaceAll(key, "-", "_")); kt != nil {
+		return kt.typ, true
+	}
+	return "", false
+}

@@ -14,14 +14,14 @@ import (
 )
 
 const sample = `mail ravi.k@example.co.in upi ravi.k@okaxis gst 29ABCPE1234F1Z5 pan ABCPE1234F ` +
-	`card 4111 1111 1111 1111 aadhaar 5234 5678 9012 phone +91 98450 12345 alt 9845012345 ` +
+	`card 4111 1111 1111 1111 aadhaar 5234 5678 9012 phone +91 98450 12345 alt 9845012345 cc +919845067890 ` +
 	`dl MH14 20110062821 {"cvv": "123", "customer_name": "Ravi Kumar"} dob=1990-04-12 ` +
 	`name='Ananya Iyer' passport_no=K8765432 account_number=50100123456789 epic_no: ABC1234567`
 
 var leaks = []string{"ravi.k@", "29ABCPE", "ABCPE1234F", "4111 1111", "5234 5678", "98450", "9845012345",
 	"MH14", `"123"`, "Ravi Kumar", "1990-04-12", "Ananya", "K8765432", "50100123456789", "ABC1234567"}
 
-var kept = []string{"XXXX-XXXX-XXXX-1111", "XXXX-XXXX-9012", "XXXXXX2345", `"cvv": "[REDACTED]"`, `name='[REDACTED]'`}
+var kept = []string{"XXXX-XXXX-XXXX-1111", "XXXX-XXXX-9012", "XXXXXX2345", "cc XXXXXX7890", `"cvv": "[REDACTED]"`, `name='[REDACTED]'`}
 
 func applyGo(t *testing.T, ps []Pattern, s string) string {
 	for _, p := range ps {
