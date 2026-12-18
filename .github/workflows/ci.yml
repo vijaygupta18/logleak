@@ -24,3 +24,18 @@ jobs:
         run: go test -race ./...
       - name: scan sample logs
         run: go run ./cmd/logleak scan examples/sample-logs --no-color
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: logleak:ci
+      - name: scan sample logs with the image
+        run: docker run --rm -v "$PWD/examples/sample-logs:/data:ro" logleak:ci scan /data --no-color --fail-on critical || test $? -eq 1

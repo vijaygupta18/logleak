@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -22,7 +23,18 @@ import (
 	"github.com/vijaygupta18/logleak/internal/scan"
 )
 
-var version = "0.1.0"
+// version is set by the release build (-X main.version=...). For
+// "go install ...@vX.Y.Z" builds it comes from the module build info.
+var version = "dev"
+
+func init() {
+	if version != "dev" {
+		return
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		version = strings.TrimPrefix(bi.Main.Version, "v")
+	}
+}
 
 const usage = `logleak — find Indian personal data in your logs, and stop it at the source.
 
@@ -68,7 +80,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version", "--version", "-v":
-		fmt.Println("logleak", version)
+		fmt.Println("logleak", strings.TrimPrefix(version, "v"))
 	case "scan":
 		code, err := runScan(os.Args[2:])
 		if err != nil {

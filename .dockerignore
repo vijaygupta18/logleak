@@ -1,0 +1,6 @@
+.git
+bin
+dist
+*.html
+logleak-redact.*
+logleak_redact.py
