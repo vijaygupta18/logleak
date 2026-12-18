@@ -13,14 +13,12 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/vijaygupta18/logleak/internal/detect"
 	"github.com/vijaygupta18/logleak/internal/report"
 	"github.com/vijaygupta18/logleak/internal/rules"
 	"github.com/vijaygupta18/logleak/internal/scan"
-	"github.com/vijaygupta18/logleak/internal/source"
 )
 
 var version = "0.1.0"
@@ -28,9 +26,14 @@ var version = "0.1.0"
 const usage = `logleak — find Indian personal data in your logs, and stop it at the source.
 
 Usage:
-  logleak scan [flags] <file|dir>...        scan log files (plain, JSON lines, .gz)
-  logleak scan --es <url> --index <pattern> scan Elasticsearch / OpenSearch (read-only)
+  logleak scan [flags] <file|dir|->...         log files (plain, JSON lines, .gz) or stdin
+  logleak scan --es <url> --index <pattern>    Elasticsearch / OpenSearch
+  logleak scan --s3 s3://bucket/prefix         S3 (sampled objects)
+  logleak scan --cloudwatch '/ecs/*'           CloudWatch Logs
+  logleak scan --loki <url> --loki-query '{app="kyc"}'   Grafana Loki
   logleak version
+
+Every source is read-only. Raw values never appear in the output.
 
 Flags:
 `
@@ -45,6 +48,13 @@ type options struct {
 	failOn, minConf                            string
 	workers                                    int
 	noColor, includeIP                         bool
+	service                                    string
+	s3                                         multiFlag
+	s3Max                                      int
+	awsRegion, awsProfile, awsEndpoint         string
+	cloudwatch                                 string
+	loki, lokiQuery, lokiUser, lokiPass        string
+	lokiToken, lokiOrg                         string
 }
 
 func main() {
@@ -80,7 +90,18 @@ func newFlagSet(o *options) *flag.FlagSet {
 	fs.StringVar(&o.esUser, "es-user", os.Getenv("LOGLEAK_ES_USER"), "basic-auth user (env LOGLEAK_ES_USER)")
 	fs.StringVar(&o.esPass, "es-password", "", "basic-auth password (prefer env LOGLEAK_ES_PASSWORD)")
 	fs.StringVar(&o.esAPIKey, "es-api-key", "", "API key (prefer env LOGLEAK_ES_API_KEY)")
-	fs.StringVar(&o.since, "since", "", "only documents newer than this, e.g. 24h, 7d (Elasticsearch)")
+	fs.StringVar(&o.since, "since", "", "only logs newer than this, e.g. 30m, 24h, 7d (Elasticsearch, CloudWatch, Loki; default 24h for the last two)")
+	fs.StringVar(&o.service, "service", "", "service name for files and stdin (default: guessed from the file name)")
+	fs.Var(&o.s3, "s3", "S3 location to scan, s3://bucket/prefix (repeatable)")
+	fs.IntVar(&o.s3Max, "s3-max-objects", 1000, "max objects per S3 location, sampled evenly across the listing")
+	fs.StringVar(&o.awsRegion, "aws-region", "", "AWS region (default from the AWS config chain)")
+	fs.StringVar(&o.awsProfile, "aws-profile", "", "AWS shared config profile")
+	fs.StringVar(&o.awsEndpoint, "aws-endpoint", "", "custom AWS endpoint (MinIO, LocalStack)")
+	fs.StringVar(&o.cloudwatch, "cloudwatch", "", "CloudWatch log groups, comma-separated; a trailing * matches a prefix")
+	fs.StringVar(&o.loki, "loki", "", "Grafana Loki URL, e.g. http://loki:3100")
+	fs.StringVar(&o.lokiQuery, "loki-query", "", `LogQL stream selector (default {job=~".+"})`)
+	fs.StringVar(&o.lokiUser, "loki-user", os.Getenv("LOGLEAK_LOKI_USER"), "Loki basic-auth user (env LOGLEAK_LOKI_USER)")
+	fs.StringVar(&o.lokiOrg, "loki-org", "", "Loki tenant (X-Scope-OrgID)")
 	fs.BoolVar(&o.insecure, "insecure", false, "skip TLS verification (Elasticsearch)")
 	fs.Int64Var(&o.limit, "limit", 0, "max lines per file / documents per index (0 = all lines, 100k docs)")
 	fs.StringVar(&o.format, "format", "text", "report format: text, md, json")
@@ -128,8 +149,10 @@ func runScan(args []string) (int, error) {
 	if v := os.Getenv("LOGLEAK_ES_API_KEY"); o.esAPIKey == "" {
 		o.esAPIKey = v
 	}
-	if len(paths) == 0 && o.es == "" {
-		return 2, errors.New("nothing to scan: give log files/directories, or --es and --index")
+	o.lokiPass = os.Getenv("LOGLEAK_LOKI_PASSWORD")
+	o.lokiToken = os.Getenv("LOGLEAK_LOKI_TOKEN")
+	if len(paths) == 0 && o.es == "" && len(o.s3) == 0 && o.cloudwatch == "" && o.loki == "" {
+		return 2, errNothingToScan
 	}
 	if o.es != "" && o.index == "" {
 		return 2, errors.New("--es needs --index")
@@ -159,31 +182,12 @@ func runScan(args []string) (int, error) {
 	detOpts := detect.Options{IP: o.includeIP}
 	total := scan.NewWithOptions(detOpts)
 
-	if len(paths) > 0 {
-		files, err := source.ExpandPaths(paths)
-		if err != nil {
-			return 2, err
-		}
-		total.Stats.Sources += len(files)
-		if err := scanFiles(ctx, files, o, detOpts, total); err != nil {
-			return 2, err
-		}
+	jobs, err := buildJobs(ctx, o, paths)
+	if err != nil {
+		return 2, err
 	}
-	if o.es != "" {
-		indexes := map[string]bool{}
-		s := scan.NewWithOptions(detOpts)
-		err := source.ScanElastic(ctx, source.ElasticConfig{
-			URL: o.es, Index: o.index, User: o.esUser, Password: o.esPass, APIKey: o.esAPIKey,
-			Since: o.since, Limit: o.limit, Insecure: o.insecure,
-		}, func(index string, doc map[string]any) {
-			indexes[index] = true
-			s.Doc(scan.Origin{Source: index, DefaultService: source.ServiceFromIndex(index)}, doc)
-		})
-		if err != nil {
-			return 2, err
-		}
-		total.Merge(s)
-		total.Stats.Sources += len(indexes)
+	if err := runJobs(ctx, o.workers, jobs, detOpts, total); err != nil {
+		return 2, err
 	}
 	total.Finish()
 
@@ -228,51 +232,6 @@ func runScan(args []string) (int, error) {
 		}
 	}
 	return 0, nil
-}
-
-func scanFiles(ctx context.Context, files []source.File, o *options, detOpts detect.Options, total *scan.Scanner) error {
-	jobs := make(chan source.File)
-	var (
-		mu       sync.Mutex
-		firstErr error
-		wg       sync.WaitGroup
-	)
-	for i := 0; i < o.workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s := scan.NewWithOptions(detOpts)
-			for f := range jobs {
-				origin := scan.Origin{Source: f.Path, DefaultService: f.Service}
-				err := source.ReadLines(f.Path, o.limit, func(line []byte) { s.Line(origin, line) })
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-				}
-			}
-			mu.Lock()
-			total.Merge(s)
-			mu.Unlock()
-		}()
-	}
-	for _, f := range files {
-		select {
-		case jobs <- f:
-		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	close(jobs)
-	wg.Wait()
-	if firstErr != nil {
-		fmt.Fprintln(os.Stderr, "logleak: warning:", firstErr)
-	}
-	return ctx.Err()
 }
 
 func writeRules(o *options, findings []*scan.Finding) error {

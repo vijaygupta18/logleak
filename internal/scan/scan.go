@@ -67,6 +67,7 @@ type Origin struct {
 // Scanner aggregates findings. Not safe for concurrent use; use one per
 // goroutine and Merge them.
 type Scanner struct {
+	srcs     map[string]struct{}
 	opts     detect.Options
 	det      *detect.Detector
 	findings map[Key]*Finding
@@ -78,11 +79,16 @@ func New() *Scanner { return NewWithOptions(detect.Options{}) }
 
 // NewWithOptions returns a Scanner whose detector uses o.
 func NewWithOptions(o detect.Options) *Scanner {
-	return &Scanner{opts: o, det: detect.NewWithOptions(o), findings: map[Key]*Finding{}, Stats: Stats{Rejected: map[detect.Type]int64{}}}
+	return &Scanner{srcs: map[string]struct{}{}, opts: o, det: detect.NewWithOptions(o), findings: map[Key]*Finding{}, Stats: Stats{Rejected: map[detect.Type]int64{}}}
 }
 
 // Line processes one raw log line. JSON lines are parsed; anything else is text.
-func (s *Scanner) Line(o Origin, line []byte) {
+func (s *Scanner) Line(o Origin, line []byte) { s.LineAt(o, line, time.Time{}) }
+
+// LineAt is Line with a fallback timestamp for lines that carry none (for
+// example CloudWatch or Loki events, whose time is in the envelope).
+func (s *Scanner) LineAt(o Origin, line []byte, fallback time.Time) {
+	s.srcs[o.Source] = struct{}{}
 	s.Stats.Records++
 	s.Stats.Bytes += int64(len(line))
 	trimmed := bytes.TrimSpace(line)
@@ -91,27 +97,34 @@ func (s *Scanner) Line(o Origin, line []byte) {
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		dec.UseNumber()
 		if dec.Decode(&obj) == nil {
-			s.record(o, obj)
+			s.record(o, obj, fallback)
 			return
 		}
 	}
 	text := string(trimmed)
 	ts := leadingTime(text)
+	if ts.IsZero() {
+		ts = fallback
+	}
 	s.text(o, o.DefaultService, ts, "", text)
 }
 
 // Doc processes one already-decoded JSON document (e.g. from Elasticsearch).
 func (s *Scanner) Doc(o Origin, doc map[string]any) {
+	s.srcs[o.Source] = struct{}{}
 	s.Stats.Records++
-	s.record(o, doc)
+	s.record(o, doc, time.Time{})
 }
 
-func (s *Scanner) record(o Origin, obj map[string]any) {
+func (s *Scanner) record(o Origin, obj map[string]any, fallback time.Time) {
 	svc := serviceOf(obj)
 	if svc == "" {
 		svc = o.DefaultService
 	}
 	ts := timeOf(obj)
+	if ts.IsZero() {
+		ts = fallback
+	}
 	s.walk(o, svc, ts, "", obj, 0)
 }
 
@@ -213,6 +226,9 @@ func (s *Scanner) add(o Origin, k Key, m detect.Match, ts time.Time) {
 
 // Merge folds other into s. other must not be used afterwards.
 func (s *Scanner) Merge(other *Scanner) {
+	for src := range other.srcs {
+		s.srcs[src] = struct{}{}
+	}
 	s.Stats.Records += other.Stats.Records
 	s.Stats.Bytes += other.Stats.Bytes
 	for t, n := range other.det.Rejected() {
@@ -254,6 +270,7 @@ func (s *Scanner) Finish() {
 		s.Stats.Rejected[t] += n
 	}
 	s.det = detect.NewWithOptions(s.opts)
+	s.Stats.Sources = len(s.srcs)
 }
 
 // Findings sorted by severity, then by distinct values, then hits.
