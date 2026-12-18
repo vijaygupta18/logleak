@@ -136,6 +136,11 @@ func runScan(args []string) (int, error) {
 	if o.failOn != "" && detect.ParseSeverity(o.failOn) == 0 {
 		return 2, fmt.Errorf("--fail-on must be medium, high or critical")
 	}
+	switch o.format {
+	case "text", "json", "md", "markdown":
+	default:
+		return 2, fmt.Errorf("--format must be text, md or json")
+	}
 	if detect.ParseConfidence(o.minConf) == 0 {
 		return 2, fmt.Errorf("--min-confidence must be low, medium or high")
 	}
