@@ -13,16 +13,17 @@ import (
 )
 
 // Pattern is a regex-only redaction (no checksum), so it is deliberately a
-// little broader than the scanner.
+// little broader than the scanner. Regex is RE2 syntax; Replacement uses
+// $1, $2 for capture groups.
 type Pattern struct {
 	Type        detect.Type
 	Regex       string
-	Replacement string // "$1" means the first capture group (kept: last 4 digits)
+	Replacement string
 }
 
-// Patterns in the order they must be applied: emails before UPI IDs, cards
-// before Aadhaar before phones.
-func Patterns() []Pattern {
+// valuePatterns, in the order they must be applied: emails before UPI IDs,
+// cards before Aadhaar before phones.
+func valuePatterns() []Pattern {
 	handles := make([]string, 0, len(detect.UPIHandles))
 	for h := range detect.UPIHandles {
 		handles = append(handles, regexp.QuoteMeta(h))
@@ -33,34 +34,59 @@ func Patterns() []Pattern {
 		{detect.UPI, `\b[A-Za-z0-9._-]{2,256}@(?i:` + strings.Join(handles, "|") + `)\b`, "[UPI_ID]"},
 		{detect.GSTIN, `\b[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b`, "[GSTIN]"},
 		{detect.PAN, `\b[A-Z]{3}[ABCFGHLJPT][A-Z][0-9]{4}[A-Z]\b`, "[PAN]"},
+		{detect.DrivingLicence, `\b[A-Z]{2}[0-9]{2}[ -]?(?:19|20)[0-9]{2}[0-9]{7}\b`, "[DL]"},
 		{detect.Card, `\b[0-9](?:[ -]?[0-9]){8,14}[ -]?([0-9]{4})\b`, "XXXX-XXXX-XXXX-$1"},
 		{detect.Aadhaar, `\b[2-9][0-9]{3}[ -]?[0-9]{4}[ -]?([0-9]{4})\b`, "XXXX-XXXX-$1"},
 		{detect.Phone, `(?:\+91[ -]?|\b(?:91|0)?)[6-9][0-9]{4}[ -]?[0-9]([0-9]{4})\b`, "XXXXXX$1"},
+		{detect.IPAddress, `\b([0-9]{1,3}\.[0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}\b`, "$1.x.x"},
 	}
 }
 
-// Plan is what to redact: pattern types for free text, and exact fields for
-// types that are only detectable by field name.
-type Plan struct {
-	Patterns []Pattern
-	Fields   []string // dotted JSON paths, e.g. "bank.account_number"
+// keyedPatterns redact the value after a key in text: "cvv": "123", dob=1990-01-02, name='Ravi'.
+func keyedPatterns(t detect.Type) []Pattern {
+	keys := detect.KeyedKeys()[t]
+	if keys == "" {
+		return nil
+	}
+	pre := `(?i)(\b(?:` + keys + `)["']?\s*[=:]\s*`
+	unquoted := `[^\s,;}&"'\])]+`
+	if t == detect.Name {
+		unquoted = `[A-Za-z][A-Za-z.']*(?: [A-Z][A-Za-z.']*)*`
+	}
+	return []Pattern{
+		{t, pre + `")[^"]*(")`, "$1[REDACTED]$2"},
+		{t, pre + `')[^']*(')`, "$1[REDACTED]$2"},
+		{t, pre + `)` + unquoted, "$1[REDACTED]"},
+	}
 }
 
-// PlanFor builds a plan for the given findings (all patterns if all is true).
+// Plan is what to redact: patterns for text, and exact structured fields.
+type Plan struct {
+	Patterns []Pattern
+	Fields   []string // dotted JSON paths of keyed types, e.g. "beneficiary.account_number"
+}
+
+// PlanFor builds a plan for the given findings. With all, every type except
+// IP addresses is included.
 func PlanFor(findings []*scan.Finding, all bool) Plan {
 	found := map[detect.Type]bool{}
 	fields := map[string]bool{}
 	for _, f := range findings {
 		found[f.Type] = true
-		if f.Type == detect.BankAccount || f.Type == detect.Passport {
-			if p := cleanField(f.Field); p != "" {
-				fields[p] = true
-			}
+		if detect.IsKeyed(f.Type) && !strings.ContainsAny(f.Field, ":()") {
+			fields[strings.ReplaceAll(f.Field, "[]", "")] = true
 		}
 	}
+	want := func(t detect.Type) bool { return found[t] || all && t != detect.IPAddress }
 	var p Plan
-	for _, pat := range Patterns() {
-		if all || found[pat.Type] {
+	// keyed values first: they are the most specific
+	for _, t := range detect.AllTypes {
+		if detect.IsKeyed(t) && want(t) {
+			p.Patterns = append(p.Patterns, keyedPatterns(t)...)
+		}
+	}
+	for _, pat := range valuePatterns() {
+		if want(pat.Type) {
 			p.Patterns = append(p.Patterns, pat)
 		}
 	}
@@ -71,16 +97,46 @@ func PlanFor(findings []*scan.Finding, all bool) Plan {
 	return p
 }
 
-// cleanField drops the "message:" text-key suffix form and array markers.
-func cleanField(f string) string {
-	if i := strings.IndexByte(f, ':'); i >= 0 {
-		f = f[i+1:]
+// AllPatterns returns every redaction pattern (keyed and value), for libraries.
+func AllPatterns(includeIP bool) []Pattern {
+	var out []Pattern
+	for _, t := range detect.AllTypes {
+		if detect.IsKeyed(t) {
+			out = append(out, keyedPatterns(t)...)
+		}
 	}
-	f = strings.ReplaceAll(f, "[]", "")
-	if f == "(text)" {
-		return ""
+	for _, p := range valuePatterns() {
+		if p.Type != detect.IPAddress || includeIP {
+			out = append(out, p)
+		}
 	}
-	return f
+	return out
+}
+
+// Formats lists the supported --rules values.
+var Formats = []string{"otel", "vector", "logstash", "python"}
+
+// DefaultFile is the default output file per format.
+var DefaultFile = map[string]string{
+	"otel": "logleak-redact.yaml", "vector": "logleak-redact.toml",
+	"logstash": "logleak-redact.conf", "python": "logleak_redact.py",
+}
+
+// Write writes p in the given format.
+func Write(w io.Writer, format string, p Plan) error {
+	switch format {
+	case "otel":
+		WriteOTel(w, p)
+	case "vector":
+		WriteVector(w, p)
+	case "logstash":
+		WriteLogstash(w, p)
+	case "python":
+		WritePython(w, p)
+	default:
+		return fmt.Errorf("unknown rules format %q (want %s)", format, strings.Join(Formats, ", "))
+	}
+	return nil
 }
 
 // WriteOTel writes an OpenTelemetry Collector transform processor.
@@ -94,22 +150,22 @@ func WriteOTel(w io.Writer, p Plan) {
 	fmt.Fprintln(w, "    log_statements:")
 	fmt.Fprintln(w, "      - context: log")
 	fmt.Fprintln(w, "        statements:")
-	for _, pat := range p.Patterns {
-		re, repl := ottlString(pat.Regex), ottlString(otelDollar(pat.Replacement))
-		fmt.Fprintf(w, "          # %s\n", pat.Type)
-		fmt.Fprintf(w, "          - replace_pattern(body, %s, %s) where IsString(body)\n", re, repl)
-		fmt.Fprintf(w, "          - replace_all_patterns(body, \"value\", %s, %s) where IsMap(body)\n", re, repl)
-		fmt.Fprintf(w, "          - replace_all_patterns(attributes, \"value\", %s, %s)\n", re, repl)
-	}
 	for _, f := range p.Fields {
 		last := f[strings.LastIndexByte(f, '.')+1:]
-		fmt.Fprintf(w, "          # field-only type at %s\n", f)
-		fmt.Fprintf(w, "          - set(attributes[%q], \"[REDACTED]\") where attributes[%q] != nil\n", last, last)
 		path := "body"
 		for _, seg := range strings.Split(f, ".") {
 			path += fmt.Sprintf("[%q]", seg)
 		}
+		fmt.Fprintf(w, "          # field %s\n", f)
 		fmt.Fprintf(w, "          - set(%s, \"[REDACTED]\") where IsMap(body) and %s != nil\n", path, path)
+		fmt.Fprintf(w, "          - set(attributes[%q], \"[REDACTED]\") where attributes[%q] != nil\n", last, last)
+	}
+	for _, pat := range p.Patterns {
+		re, repl := ottlString(pat.Regex), ottlString(dollarEscape(pat.Replacement))
+		fmt.Fprintf(w, "          # %s\n", pat.Type)
+		fmt.Fprintf(w, "          - replace_pattern(body, %s, %s) where IsString(body)\n", re, repl)
+		fmt.Fprintf(w, "          - replace_all_patterns(body, \"value\", %s, %s) where IsMap(body)\n", re, repl)
+		fmt.Fprintf(w, "          - replace_all_patterns(attributes, \"value\", %s, %s)\n", re, repl)
 	}
 }
 
@@ -120,30 +176,111 @@ func WriteVector(w io.Writer, p Plan) {
 	fmt.Fprintln(w, `type = "remap"`)
 	fmt.Fprintln(w, `inputs = ["YOUR_SOURCE"]`)
 	fmt.Fprintln(w, "source = '''")
-	if len(p.Patterns) > 0 {
-		fmt.Fprintln(w, "if is_string(.message) {")
-		fmt.Fprintln(w, "  msg = string!(.message)")
-		for _, pat := range p.Patterns {
-			fmt.Fprintf(w, "  msg = replace(msg, r'%s', %q) # %s\n", pat.Regex, otelDollar(pat.Replacement), pat.Type)
-		}
-		fmt.Fprintln(w, "  .message = msg")
-		fmt.Fprintln(w, "}")
-	}
 	for _, f := range p.Fields {
 		path := vrlPath(f)
 		fmt.Fprintf(w, "if exists(%s) { %s = \"[REDACTED]\" }\n", path, path)
 	}
+	if len(p.Patterns) > 0 {
+		fmt.Fprintln(w, "if is_string(.message) {")
+		fmt.Fprintln(w, "  msg = string!(.message)")
+		for _, pat := range p.Patterns {
+			fmt.Fprintf(w, "  msg = replace(msg, r'%s', %q) # %s\n", strings.ReplaceAll(pat.Regex, "'", `\x27`), dollarEscape(pat.Replacement), pat.Type)
+		}
+		fmt.Fprintln(w, "  .message = msg")
+		fmt.Fprintln(w, "}")
+	}
 	fmt.Fprintln(w, "'''")
 }
 
-// otelDollar escapes '$' for config-file env interpolation (both the
+// WriteLogstash writes a Logstash filter block (Ruby regex via mutate gsub).
+func WriteLogstash(w io.Writer, p Plan) {
+	fmt.Fprintln(w, "# Generated by logleak. Include in your Logstash pipeline's filter section.")
+	fmt.Fprintln(w, "filter {")
+	for _, f := range p.Fields {
+		ref := ""
+		for _, seg := range strings.Split(f, ".") {
+			ref += "[" + seg + "]"
+		}
+		fmt.Fprintf(w, "  if %s { mutate { replace => { \"%s\" => \"[REDACTED]\" } } }\n", ref, ref)
+	}
+	if len(p.Patterns) > 0 {
+		fmt.Fprintln(w, "  mutate {")
+		fmt.Fprintln(w, "    gsub => [")
+		for i, pat := range p.Patterns {
+			comma := ","
+			if i == len(p.Patterns)-1 {
+				comma = ""
+			}
+			fmt.Fprintf(w, "      \"message\", \"%s\", \"%s\"%s # %s\n", rubyRegex(pat.Regex), rubyRepl(pat.Replacement), comma, pat.Type)
+		}
+		fmt.Fprintln(w, "    ]")
+		fmt.Fprintln(w, "  }")
+	}
+	fmt.Fprintln(w, "}")
+}
+
+// WritePython writes a module with redact() and a logging.Filter.
+func WritePython(w io.Writer, p Plan) {
+	fmt.Fprintln(w, `"""Generated by logleak: redact personal data from Python logs.
+
+    import logging
+    from logleak_redact import RedactPIIFilter
+    for h in logging.getLogger().handlers:
+        h.addFilter(RedactPIIFilter())
+"""`)
+	fmt.Fprintln(w, "import logging")
+	fmt.Fprintln(w, "import re")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "_PATTERNS = [")
+	for _, pat := range p.Patterns {
+		fmt.Fprintf(w, "    (re.compile(r\"\"\"%s\"\"\"), r\"%s\"),  # %s\n", pat.Regex, pyRepl(pat.Replacement), pat.Type)
+	}
+	fmt.Fprintln(w, "]")
+	fmt.Fprintln(w)
+	keys := []string{}
+	for _, f := range p.Fields {
+		keys = append(keys, fmt.Sprintf("%q", f[strings.LastIndexByte(f, '.')+1:]))
+	}
+	fmt.Fprintf(w, "_FIELDS = {%s}\n\n", strings.Join(keys, ", "))
+	fmt.Fprintln(w, `
+def redact(text):
+    for pattern, repl in _PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+class RedactPIIFilter(logging.Filter):
+    """Redacts the formatted message and any string attributes passed via extra=."""
+
+    def filter(self, record):
+        record.msg = redact(record.getMessage())
+        record.args = None
+        for key, value in list(record.__dict__.items()):
+            if key in _FIELDS:
+                setattr(record, key, "[REDACTED]")
+            elif isinstance(value, str) and key not in ("msg", "name", "levelname", "pathname", "filename", "module", "funcName", "processName", "threadName"):
+                setattr(record, key, redact(value))
+        return True`)
+}
+
+// dollarEscape escapes '$' for config-file env interpolation (both the
 // Collector and Vector treat "$$" as a literal '$').
-func otelDollar(s string) string { return strings.ReplaceAll(s, "$", "$$") }
+func dollarEscape(s string) string { return strings.ReplaceAll(s, "$", "$$") }
 
 // ottlString quotes s as an OTTL string literal.
 func ottlString(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
+
+// rubyRegex avoids quote characters, which Logstash strings cannot escape by default.
+func rubyRegex(s string) string {
+	return strings.NewReplacer(`"`, `\x22`, `'`, `\x27`).Replace(s)
+}
+
+var groupRef = regexp.MustCompile(`\$([0-9])`)
+
+func rubyRepl(s string) string { return groupRef.ReplaceAllString(s, `\$1`) }
+func pyRepl(s string) string   { return groupRef.ReplaceAllString(s, `\g<$1>`) }
 
 var vrlIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
