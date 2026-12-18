@@ -144,8 +144,10 @@ var (
 	aadhaarHint = regexp.MustCompile(`(?i)aadh?aa?r|\buid\b|uidai`)
 	phoneHint   = regexp.MustCompile(`(?i)phone|mobile|msisdn|contact|whats_?app|\bmob\b|^to$|recipient|receiver|\bsms\b|\botp\b`)
 	// idLike keys hold identifiers, not people: numbers in them are not PII.
-	idLike = regexp.MustCompile(`(?i)(^|[._-])(ids?|uuid|guid|request|req|trace|span|order|txn|transaction|ref|reference|hash|nonce|seq|sequence|offset|ts|epoch|time|timestamp|upstream|port|pid|count|amount|latency|duration)([._-]?(id|no|num))?$|[a-z]Id$`)
-	dlHint = regexp.MustCompile(`(?i)(^|[^a-z])dl([^a-z]|$)|licen[cs]e|driving`)
+	idLike = regexp.MustCompile(`(?i)(^|[._-])(ids?|uuid|guid|request|req|trace|span|order|txn|transaction|ref|reference|hash|nonce|seq|sequence|offset|ts|epoch|time|timestamp|upstream|port|pid|count|amount|latency|duration|size|bytes|length|len|total|available|required|free|used|capacity|memory|mem|disk|quota|limit|version|build)([._-]?(id|no|num))?$|[a-z]Id$`)
+	// freeTextKey: fields that hold prose, where a bare number has no key of its own.
+	freeTextKey = regexp.MustCompile(`(?i)^(msg|message|log|text|body|error|err|description|desc|note|notes|comment|details|reason|summary|content|payload|data|line|event)?$`)
+	dlHint      = regexp.MustCompile(`(?i)(^|[^a-z])dl([^a-z]|$)|licen[cs]e|driving`)
 	// Indian state / UT codes used as the first two letters of a driving licence.
 	dlStates = map[string]bool{}
 )
@@ -324,8 +326,13 @@ func Adjust(m Match, key, before string) Confidence {
 			return Low // a bare 12-digit number: 1 in 10 random IDs pass Verhoeff
 		}
 	case Phone:
-		if m.Confidence < High && (phoneHint.MatchString(key) || phoneHint.MatchString(near)) {
-			return High
+		if m.Confidence < High {
+			if phoneHint.MatchString(key) || phoneHint.MatchString(near) {
+				return High
+			}
+			if !freeTextKey.MatchString(key) {
+				return Low // a bare 10-digit number under downloadSize, total, user_id ...
+			}
 		}
 	case DrivingLicence:
 		if m.Confidence < High && (dlHint.MatchString(key) || dlHint.MatchString(near)) {
@@ -378,6 +385,7 @@ func (d *Detector) Find(field, s string) []Match {
 	}
 	f := scanFeatures(s)
 	var out []Match
+	defer func() { raiseNamesWithCompany(out) }()
 	// 2. key=value pairs in text: "name=\"Ravi Kumar\" dob=1990-01-02".
 	if f.kv && f.letters >= 3 && mayHaveKeyedPair(s) {
 		out = d.keyedInText(s, out)
@@ -450,6 +458,13 @@ func (d *Detector) boundaryOK(r *rule, s string, start, end int) bool {
 		return false
 	}
 	if prev == '.' && start > 1 && isDigit(s[start-2]) {
+		return false
+	}
+	// "BFE2BFAF-2785-4051-8569-8283...", "ord-9845012345": a dash chain is an ID.
+	if prev == '-' && start > 1 && isAlnum(s[start-2]) {
+		return false
+	}
+	if next == '-' && end+1 < len(s) && isAlnum(s[end+1]) {
 		return false
 	}
 	if next == '.' && end+1 < len(s) && isDigit(s[end+1]) {
@@ -575,3 +590,23 @@ func lastSegment(field string) string {
 func isDigit(b byte) bool  { return b >= '0' && b <= '9' }
 func isLetter(b byte) bool { return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
 func isAlnum(b byte) bool  { return isDigit(b) || isLetter(b) || b == '_' }
+
+// raiseNamesWithCompany: a low-confidence name (bare "name" key) on the same
+// line as other personal data is very likely a person's name.
+func raiseNamesWithCompany(ms []Match) {
+	other := false
+	for _, m := range ms {
+		if m.Type != Name && m.Confidence >= Medium {
+			other = true
+			break
+		}
+	}
+	if !other {
+		return
+	}
+	for i := range ms {
+		if ms[i].Type == Name && ms[i].Confidence == Low {
+			ms[i].Confidence = Medium
+		}
+	}
+}

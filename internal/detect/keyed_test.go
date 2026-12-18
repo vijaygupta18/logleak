@@ -11,8 +11,8 @@ func TestKeyedWholeValues(t *testing.T) {
 		{"customer.full_name", "Ravi Kumar", Name, High},
 		{"payer.firstName", "ananya", Name, High},
 		{"beneficiary-name", "RAVI KUMAR", Name, High},
-		{"product.name", "Gold Plan", Name, Medium}, // bare "name": medium at most
-		{"payer.name", "ishaan mehta", Name, High},  // parent says it is a person
+		{"product.name", "Gold Plan", Name, Low},   // bare "name": apps, products, events
+		{"payer.name", "ishaan mehta", Name, High}, // parent says it is a person
 		{"event.name", "checkout", Name, Low},
 		{"dob", "1990-04-12", DOB, High},
 		{"dateOfBirth", "12/04/1990", DOB, High},
@@ -97,5 +97,38 @@ func BenchmarkFindKeyValueLine(b *testing.B) {
 	b.SetBytes(int64(len(line)))
 	for i := 0; i < b.N; i++ {
 		d.Find("message", line)
+	}
+}
+
+// Regressions from scanning real macOS system logs.
+func TestRealWorldFalsePositives(t *testing.T) {
+	for _, c := range [][2]string{
+		{"message", "(pid/1007/com.apple.lighthouse.Worker.BFE2BFAF-2785-4051-8569-828333758E07) <Notice>"},
+		{"message", "order ord-9845012345 shipped"},
+	} {
+		if m := New().Find(c[0], c[1]); len(m) != 0 {
+			t.Errorf("Find(%q) = %+v, want nothing", c[1], m)
+		}
+	}
+	// a byte size under a non-phone key is not a phone
+	m := Adjust(Match{Type: Phone, Confidence: Medium}, "downloadSize", "downloadSize = ")
+	if m != Low {
+		t.Errorf("phone under downloadSize = %s, want low", m)
+	}
+	if m := Adjust(Match{Type: Phone, Confidence: Medium}, "message", "call me on "); m != Medium {
+		t.Errorf("phone in free text = %s, want medium", m)
+	}
+}
+
+func TestBareNameRaisedByCompany(t *testing.T) {
+	alone := New().Find("message", `app name="Logic Pro" launched`)
+	if len(alone) != 1 || alone[0].Confidence != Low {
+		t.Fatalf("bare name alone = %+v, want low", alone)
+	}
+	with := New().Find("message", `mismatch pan=ABCPE1234F name="Ravi Kumar"`)
+	for _, m := range with {
+		if m.Type == Name && m.Confidence != Medium {
+			t.Fatalf("bare name next to a PAN = %s, want medium", m.Confidence)
+		}
 	}
 }

@@ -70,10 +70,8 @@ var keyedTypes = []keyedType{
 			if !bareName.MatchString(key) || personParent.MatchString(parent) {
 				return strings.ToLower(v), High, true
 			}
-			// "name" alone is also used for products, events and services.
-			if strings.Contains(v, " ") {
-				return strings.ToLower(v), Medium, true
-			}
+			// "name" alone is also used for apps, products, events and services;
+			// it is raised to medium when the same line holds other personal data.
 			return strings.ToLower(v), Low, true
 		}},
 }
