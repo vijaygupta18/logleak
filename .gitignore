@@ -1,0 +1,6 @@
+/bin/
+/dist/
+logleak-redact.yaml
+logleak-redact.toml
+*.test
+*.out
