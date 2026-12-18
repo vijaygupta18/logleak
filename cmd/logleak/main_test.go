@@ -94,3 +94,34 @@ func TestFlagErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestBaselineIgnoreAndHTML(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.json")
+	if code, err := runScan([]string{"../../examples/sample-logs", "--format", "json", "--out", base}); err != nil || code != 0 {
+		t.Fatalf("baseline scan: %d %v", code, err)
+	}
+	// Same logs against their own baseline: nothing new, so CI passes.
+	if code, err := runScan([]string{"../../examples/sample-logs", "--baseline", base, "--fail-on", "critical", "--format", "json", "--out", filepath.Join(dir, "again.json")}); err != nil || code != 0 {
+		t.Fatalf("rescan with baseline should pass, got %d %v", code, err)
+	}
+	// Ignore one service, render HTML.
+	html := filepath.Join(dir, "r.html")
+	code, err := runScan([]string{"../../examples/sample-logs", "--ignore", "payouts", "--ignore", "*:*:name", "--format", "html", "--out", html})
+	if err != nil || code != 0 {
+		t.Fatalf("html scan: %d %v", code, err)
+	}
+	b, _ := os.ReadFile(html)
+	s := string(b)
+	for _, want := range []string{"<!DOCTYPE html>", "kyc-service", "3 finding(s) ignored", "driving_licence"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("html missing %q", want)
+		}
+	}
+	if strings.Contains(s, "beneficiary.account_number") {
+		t.Error("ignored service still in report")
+	}
+	if strings.Contains(s, "http://") || strings.Contains(s, "https://") {
+		t.Error("html report must be self-contained (no external URLs)")
+	}
+}

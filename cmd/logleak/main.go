@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/vijaygupta18/logleak/internal/detect"
+	"github.com/vijaygupta18/logleak/internal/policy"
 	"github.com/vijaygupta18/logleak/internal/report"
 	"github.com/vijaygupta18/logleak/internal/rules"
 	"github.com/vijaygupta18/logleak/internal/scan"
@@ -55,6 +56,8 @@ type options struct {
 	cloudwatch                                 string
 	loki, lokiQuery, lokiUser, lokiPass        string
 	lokiToken, lokiOrg                         string
+	ignore                                     multiFlag
+	ignoreFile, baseline                       string
 }
 
 func main() {
@@ -104,7 +107,10 @@ func newFlagSet(o *options) *flag.FlagSet {
 	fs.StringVar(&o.lokiOrg, "loki-org", "", "Loki tenant (X-Scope-OrgID)")
 	fs.BoolVar(&o.insecure, "insecure", false, "skip TLS verification (Elasticsearch)")
 	fs.Int64Var(&o.limit, "limit", 0, "max lines per file / documents per index (0 = all lines, 100k docs)")
-	fs.StringVar(&o.format, "format", "text", "report format: text, md, json")
+	fs.StringVar(&o.format, "format", "text", "report format: text, md, json, html")
+	fs.Var(&o.ignore, "ignore", "ignore findings matching service[:field[:type]] globs (repeatable)")
+	fs.StringVar(&o.ignoreFile, "ignore-file", ".logleakignore", "file of ignore rules, one per line (skipped if missing)")
+	fs.StringVar(&o.baseline, "baseline", "", "previous --format json report; marks new findings and makes --fail-on count only new ones")
 	fs.StringVar(&o.out, "out", "", "write the report to this file instead of stdout")
 	fs.StringVar(&o.rulesFmt, "rules", "", "also generate redaction rules: "+strings.Join(rules.Formats, ", "))
 	fs.StringVar(&o.rulesOut, "rules-out", "", "file for generated rules (default logleak-redact.yaml/.toml/.conf, logleak_redact.py)")
@@ -161,9 +167,24 @@ func runScan(args []string) (int, error) {
 		return 2, fmt.Errorf("--fail-on must be medium, high or critical")
 	}
 	switch o.format {
-	case "text", "json", "md", "markdown":
+	case "text", "json", "md", "markdown", "html":
 	default:
-		return 2, fmt.Errorf("--format must be text, md or json")
+		return 2, fmt.Errorf("--format must be text, md, json or html")
+	}
+	ignore, err := policy.LoadIgnore(o.ignoreFile, o.ignoreFile == ".logleakignore")
+	if err != nil {
+		return 2, err
+	}
+	for _, rule := range o.ignore {
+		if err := ignore.Add(rule); err != nil {
+			return 2, fmt.Errorf("--ignore %q: %w", rule, err)
+		}
+	}
+	var baseline policy.Baseline
+	if o.baseline != "" {
+		if baseline, err = policy.LoadBaseline(o.baseline); err != nil {
+			return 2, err
+		}
 	}
 	if detect.ParseConfidence(o.minConf) == 0 {
 		return 2, fmt.Errorf("--min-confidence must be low, medium or high")
@@ -192,7 +213,12 @@ func runScan(args []string) (int, error) {
 	total.Finish()
 
 	findings, hidden := filterConfidence(total.Findings(), detect.ParseConfidence(o.minConf))
-	r := report.Report{GeneratedAt: time.Now(), Duration: time.Since(start), Stats: total.Stats, Findings: findings, Hidden: hidden}
+	findings, ignored := ignore.Filter(findings)
+	r := report.Report{GeneratedAt: time.Now(), Duration: time.Since(start), Stats: total.Stats,
+		Findings: findings, Hidden: hidden, Ignored: ignored}
+	if baseline != nil {
+		r.New = baseline.New(findings)
+	}
 
 	var w io.Writer = os.Stdout
 	toTTY := isTTY(os.Stdout)
@@ -211,6 +237,10 @@ func runScan(args []string) (int, error) {
 		}
 	case "md", "markdown":
 		report.WriteMarkdown(w, r)
+	case "html":
+		if err := report.WriteHTML(w, r); err != nil {
+			return 2, err
+		}
 	case "text":
 		report.WriteText(w, r, toTTY && !o.noColor && os.Getenv("NO_COLOR") == "")
 	default:
@@ -226,7 +256,7 @@ func runScan(args []string) (int, error) {
 	if o.failOn != "" {
 		min := detect.ParseSeverity(o.failOn)
 		for _, f := range findings {
-			if f.Severity >= min {
+			if f.Severity >= min && (r.New == nil || r.New[f.Key]) {
 				return 1, nil
 			}
 		}
