@@ -39,3 +39,14 @@ jobs:
           tags: logleak:ci
       - name: scan sample logs with the image
         run: docker run --rm -v "$PWD/examples/sample-logs:/data:ro" logleak:ci scan /data --no-color --fail-on critical || test $? -eq 1
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run the published action from this repo
+        uses: ./
+        with:
+          args: scan examples/sample-logs --format json --out report.json
+      - name: check the action found every planted leak
+        run: test "$(python3 -c 'import json; print(len(json.load(open("report.json"))["findings"]))')" = 14
