@@ -25,6 +25,10 @@ type File struct {
 func ExpandPaths(paths []string) ([]File, error) {
 	var out []File
 	for _, p := range paths {
+		if p == "-" {
+			out = append(out, File{Path: "-", Service: "stdin"})
+			continue
+		}
 		info, err := os.Stat(p)
 		if err != nil {
 			return nil, err
@@ -97,23 +101,34 @@ func ServiceFromPath(p string) string {
 const MaxLineBytes = 4 << 20
 
 // ReadLines calls fn for every line of a (possibly gzip-compressed) file, up
-// to limit lines (0 = no limit).
+// to limit lines (0 = no limit). Path "-" reads standard input.
 func ReadLines(path string, limit int64, fn func(line []byte)) error {
+	if path == "-" {
+		return ReadLinesFrom(os.Stdin, false, limit, fn)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var r io.Reader = f
-	if strings.HasSuffix(path, ".gz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		defer gz.Close()
-		r = gz
+	if err := ReadLinesFrom(f, strings.HasSuffix(path, ".gz"), limit, fn); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
+	return nil
+}
+
+// ReadLinesFrom calls fn for every line read from r. Gzip input is detected
+// from its magic bytes when gz is false.
+func ReadLinesFrom(r io.Reader, gz bool, limit int64, fn func(line []byte)) error {
 	br := bufio.NewReaderSize(r, 256<<10)
+	if magic, _ := br.Peek(2); gz || len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			return err
+		}
+		defer zr.Close()
+		br = bufio.NewReaderSize(zr, 256<<10)
+	}
 	var n int64
 	var long []byte
 	for {
@@ -122,7 +137,7 @@ func ReadLines(path string, limit int64, fn func(line []byte)) error {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return err
 		}
 		if isPrefix || long != nil {
 			if len(long) < MaxLineBytes {
