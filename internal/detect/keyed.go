@@ -28,7 +28,7 @@ var (
 	bareName   = regexp.MustCompile(`(?i)^name$`)
 	// personParent: a bare "name" under one of these objects is a person's name.
 	personParent = regexp.MustCompile(`(?i)^(customer|cust|user|payer|payee|beneficiary|bene|holder|account_?holder|card_?holder|applicant|contact|person|sender|receiver|recipient|nominee|kyc|profile|member|patient|employee|driver|rider|passenger|guardian|owner)s?$`)
-	notNames   = map[string]bool{"null": true, "none": true, "nil": true, "na": true, "n/a": true, "unknown": true,
+	notNames     = map[string]bool{"null": true, "none": true, "nil": true, "na": true, "n/a": true, "unknown": true,
 		"test": true, "admin": true, "system": true, "true": true, "false": true, "default": true, "guest": true,
 		"anonymous": true, "user": true, "customer": true, "redacted": true, "masked": true, "xxx": true, "string": true}
 )

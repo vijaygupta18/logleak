@@ -12,7 +12,7 @@ func TestKeyedWholeValues(t *testing.T) {
 		{"payer.firstName", "ananya", Name, High},
 		{"beneficiary-name", "RAVI KUMAR", Name, High},
 		{"product.name", "Gold Plan", Name, Medium}, // bare "name": medium at most
-		{"payer.name", "ishaan mehta", Name, High}, // parent says it is a person
+		{"payer.name", "ishaan mehta", Name, High},  // parent says it is a person
 		{"event.name", "checkout", Name, Low},
 		{"dob", "1990-04-12", DOB, High},
 		{"dateOfBirth", "12/04/1990", DOB, High},
