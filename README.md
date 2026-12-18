@@ -1,135 +1,193 @@
 # logleak
 
-**Find Indian personal data in your logs, see which service leaks it, and get the redaction rules to stop it.**
+[![ci](https://github.com/vijaygupta18/logleak/actions/workflows/ci.yml/badge.svg)](https://github.com/vijaygupta18/logleak/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/vijaygupta18/logleak/redact.svg)](https://pkg.go.dev/github.com/vijaygupta18/logleak/redact)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Most teams have years of logs in Elasticsearch, S3 or on disk containing phone numbers,
-Aadhaar numbers, card numbers, PANs and UPI IDs. Under the DPDP Act that data is a liability,
-but nobody knows where it is. Generic scanners are built for US formats and match on regex
+**Find Indian personal data in your logs, see which service leaks it, and get the rules to stop it.**
+
+Most teams have months of logs in Elasticsearch, S3, CloudWatch, Loki or on disk that contain
+phone numbers, Aadhaar numbers, card numbers, PANs and UPI IDs. Under India's DPDP Act that data is a
+liability, but nobody knows where it is. Generic scanners are built for US formats and match on regex
 alone, so on Indian data they are both blind and noisy.
 
 logleak is a single read-only binary that answers three questions:
 
 1. **What** personal data is in our logs, and how many distinct people does it touch?
 2. **Where** does it come from: which service, which field, since when?
-3. **How** do we stop it? It generates OpenTelemetry Collector or Vector redaction config for exactly the leaks it found.
+3. **How** do we stop it? It generates redaction config for OpenTelemetry Collector, Vector,
+   Logstash or Python logging, and ships a Go library, covering exactly the leaks it found.
 
 ```text
 $ logleak scan ./examples/sample-logs
 
 logleak · personal data in logs
-scanned 13,000 records · 2.2 MiB · 5 source(s) · 61ms
+scanned 13,000 records · 2.3 MiB · 5 source(s) · 120ms
 
-Found 8 leak(s) across 4 service(s): 236 card · 170 aadhaar · 213 pan · 203 bank_account · 489 email · 376 upi_id · 826 phone distinct values
+Found 14 leak(s) across 4 service(s): 234 card · 249 cvv · 198 aadhaar · 215 bank_account · 176 pan · 217 voter_id · 217 driving_licence · 212 date_of_birth · 378 upi_id · 821 phone · 484 email · 419 name distinct values
 
-SEVERITY  SERVICE              FIELD                       TYPE          HITS   DISTINCT  CONF  FIRST SEEN  LAST SEEN   SAMPLE
-critical  payments-api         message:card_number         card          291    236       high  2026-11-08  2026-12-18  XXXXXXXXXXXX0148
-critical  payouts              beneficiary.account_number  bank_account  245    203       high  2026-11-18  2026-12-18  XXXXXXXXXX6193
-critical  kyc-service          (text)                      aadhaar       204    170       high  2026-09-20  2026-12-17  XXXXXXXX6337
-high      notification-worker  payload.to                  phone         1,993  579       high  2026-10-19  2026-12-18  XXXXXX1081
-high      payments-api         payer.vpa                   upi_id        606    376       high  2026-11-08  2026-12-18  s***@paytm
-high      payments-api         customer.phone              phone         316    247       high  2026-11-08  2026-12-18  XXXXXX5766
-high      kyc-service          pan                         pan           273    213       high  2026-09-19  2026-12-18  XXXPXXXXXX
-medium    notification-worker  payload.to                  email         1,007  489       high  2026-10-19  2026-12-18  r***@mail.example.org
+SEVERITY  SERVICE              FIELD                       TYPE             HITS   DISTINCT  CONF    FIRST SEEN  LAST SEEN   SAMPLE
+critical  payments-api         message:cvv                 cvv              290    249       high    2026-11-08  2026-12-18  XXX
+critical  payments-api         message:card_number         card             290    234       high    2026-11-08  2026-12-18  XXXXXXXXXXXX0051
+critical  payouts              beneficiary.account_number  bank_account     256    215       high    2026-11-18  2026-12-18  XXXXXXXXXX7789
+critical  kyc-service          (text)                      aadhaar          249    198       high    2026-09-19  2026-12-18  XXXXXXXX6904
+high      notification-worker  payload.to                  phone            2,014  577       high    2026-10-19  2026-12-18  XXXXXX2547
+high      payments-api         payer.vpa                   upi_id           600    378       high    2026-11-08  2026-12-18  d***@okaxis
+high      payments-api         customer.phone              phone            307    244       high    2026-11-08  2026-12-18  XXXXXX6957
+high      kyc-service          dl_no                       driving_licence  264    217       high    2026-09-19  2026-12-17  XXXXXXXXXXX1030
+high      kyc-service          epic_no                     voter_id         264    217       high    2026-09-19  2026-12-17  XXXXXX4016
+high      kyc-service          dob                         date_of_birth    264    212       high    2026-09-19  2026-12-17  XX-XX-XXXX
+high      kyc-service          pan                         pan              224    176       high    2026-09-20  2026-12-17  XXXPXXXXXX
+medium    notification-worker  payload.to                  email            986    484       high    2026-10-19  2026-12-18  d***@example.in
+medium    payments-api         payer.name                  name             600    270       high    2026-11-08  2026-12-18  D*** R***
+medium    kyc-service          name                        name             224    149       medium  2026-09-20  2026-12-17  R*** S***
 
-Filtered out by checksum / issuer / allow-list validation: 6,163 aadhaar · 681 card
+Filtered out by checksum / issuer / allow-list validation: 5,899 aadhaar · 730 card
 Hidden: 7 low-confidence finding(s) that look like IDs (request_id, trace, URL paths). Show with --min-confidence low.
 ```
 
-The sample logs are synthetic (generated by [`examples/gen`](examples/gen)): every value is random.
-They include a clean API gateway full of 12- and 16-digit IDs; logleak reports nothing for it.
-
-## Why it is accurate
-
-A regex alone flags every 12-digit request ID as an Aadhaar number. logleak layers three checks:
-
-| Layer | What it does |
-|---|---|
-| **Validation** | Aadhaar: Verhoeff checksum · cards: Luhn + issuer ranges (Visa, Mastercard, RuPay, Amex, Diners, JCB) · GSTIN: mod-36 checksum · PAN: holder-type letter · UPI: PSP handle allow-list |
-| **Priority** | each span of text is claimed once: a GSTIN is not also a PAN, `91XXXXXXXXXX` is a phone and not an Aadhaar |
-| **Context** | numbers under keys like `request_id`, `trace`, `order_id` or inside URL paths are downgraded to *low* confidence; a bare 12-digit number only counts as Aadhaar if a nearby key or word says so |
-
-Bank account and passport numbers have no checksum, so they are only reported under field names that say what they are (`account_number`, `passport_no`).
-
-## Safe to point at production
-
-- **Read-only.** Files are opened read-only. Elasticsearch is read with the scroll API only.
-- **Raw values never leave the process.** Output has masked samples (`XXXXXXXX6337`) and distinct counts computed from 64-bit hashes.
-- **Bounded.** `--limit` caps lines per file or documents per index; `--since 7d` limits Elasticsearch to recent data.
+The sample logs are synthetic, generated by [`examples/gen`](examples/gen) with random values. They
+plant 14 leaks across four services, plus an API gateway full of 12- and 16-digit IDs, URLs and
+version strings. logleak finds every planted value and reports nothing for the gateway. CI checks
+this on every commit.
 
 ## Install
 
 ```bash
+# binary (Linux, macOS, Windows; amd64 and arm64)
+curl -sSL https://github.com/vijaygupta18/logleak/releases/latest/download/logleak_$(uname -s | tr A-Z a-z)_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz | tar xz logleak
+
+# Go
 go install github.com/vijaygupta18/logleak/cmd/logleak@latest
+
+# Docker
+docker run --rm -v "$PWD:/data:ro" ghcr.io/vijaygupta18/logleak scan /data
 ```
 
-## Usage
+## Scan
 
 ```bash
-# files and directories: plain text, JSON lines, .gz
+# files and directories: plain text, JSON lines, .gz (detected automatically)
 logleak scan /var/log/myapp ./exported-logs
 
-# Elasticsearch / OpenSearch (read-only)
+# stdin
+kubectl logs deploy/payments-api --since=24h | logleak scan - --service payments-api
+
+# Elasticsearch / OpenSearch
 LOGLEAK_ES_API_KEY=... logleak scan --es https://es.internal:9200 --index 'logs-*' --since 7d --limit 200000
 
-# reports for a ticket or for CI
-logleak scan ./logs --format md --out pii-report.md
-logleak scan ./logs --format json --out pii-report.json
+# S3 (objects are sampled evenly across the prefix; credentials from the AWS chain)
+logleak scan --s3 s3://my-log-bucket/prod/ --s3-max-objects 500 --aws-region ap-south-1
 
-# fail a CI job if critical data shows up in test-run logs
-logleak scan ./test-output --fail-on critical
+# CloudWatch Logs (a trailing * matches a prefix)
+logleak scan --cloudwatch '/ecs/*,/aws/lambda/payments' --since 24h
+
+# Grafana Loki
+LOGLEAK_LOKI_TOKEN=... logleak scan --loki https://loki.internal --loki-query '{namespace="prod"}' --since 6h
 ```
 
-### Fix it at the source
+Sources can be combined in one run. Every source is read-only: files are opened read-only,
+Elasticsearch is read through the scroll API, S3 through `ListObjectsV2` and `GetObject`,
+CloudWatch through `DescribeLogGroups` and `FilterLogEvents`, and Loki through `query_range`.
+
+## Report
 
 ```bash
-logleak scan ./logs --rules otel      # writes logleak-redact.yaml
-logleak scan ./logs --rules vector    # writes logleak-redact.toml
+logleak scan ./logs                                    # terminal table
+logleak scan ./logs --format html --out report.html    # self-contained page: filter, sort, by service, by type
+logleak scan ./logs --format md   --out report.md      # for a ticket or an audit
+logleak scan ./logs --format json --out report.json    # for CI and dashboards
 ```
 
-Rules are generated only for the types and fields actually found. For the sample logs, the
-OpenTelemetry Collector output starts like this:
+Reports never contain raw values: only masked samples (`XXXXXXXX6904`, `D*** R***`) and distinct
+counts computed from 64-bit hashes.
+
+## Fix it at the source
+
+```bash
+logleak scan ./logs --rules otel       # OpenTelemetry Collector transform processor → logleak-redact.yaml
+logleak scan ./logs --rules vector     # Vector remap transform                     → logleak-redact.toml
+logleak scan ./logs --rules logstash   # Logstash mutate/gsub filter                → logleak-redact.conf
+logleak scan ./logs --rules python     # logging.Filter + redact()                  → logleak_redact.py
+```
+
+Rules are generated only for the types and fields that were found. They mask values in text,
+values after sensitive keys (`"cvv": "123"`, `dob=1990-04-12`, `name='Ravi Kumar'`) and whole
+structured fields (`beneficiary.account_number`). The test suite runs the same patterns through Go's
+RE2 (used by the Collector), real Python and Ruby (Logstash's engine).
+
+Pipeline rules are regex-only (no checksums), so they mask slightly more than the scanner reports.
+That is deliberate: over-masking a log line is cheap, leaking is not.
+
+### In Go services
+
+```go
+import "github.com/vijaygupta18/logleak/redact"
+
+logger := slog.New(redact.NewHandler(slog.NewJSONHandler(os.Stdout, nil)))
+logger.Info("payment failed", "phone", "+919845012345", "customer_name", "Ravi Kumar", "vpa", "ravi@okaxis")
+// {"time":"…","level":"INFO","msg":"payment failed","phone":"XXXXXX2345","customer_name":"[REDACTED]","vpa":"[UPI_ID]"}
+
+log.SetOutput(redact.NewWriter(os.Stderr)) // any logger that writes lines: log, zap, zerolog, logrus
+```
+
+## Use it in CI
+
+Fail the build when tests or staging write personal data to logs, but only for leaks that are new:
 
 ```yaml
-processors:
-  transform/logleak_redact_pii:
-    error_mode: ignore
-    log_statements:
-      - context: log
-        statements:
-          # card
-          - replace_pattern(body, "\\b[0-9](?:[ -]?[0-9]){8,14}[ -]?([0-9]{4})\\b", "XXXX-XXXX-XXXX-$$1") where IsString(body)
-          # field-only type at beneficiary.account_number
-          - set(body["beneficiary"]["account_number"], "[REDACTED]") where IsMap(body) and body["beneficiary"]["account_number"] != nil
+- uses: vijaygupta18/logleak@v1
+  with:
+    args: scan ./test-output --fail-on critical --baseline .logleak-baseline.json
 ```
 
-Pipeline rules are regex-only (no checksums), so they mask slightly more than the scanner reports. That is deliberate: over-masking a log line is cheap, leaking is not.
+Create the baseline once with `logleak scan ./test-output --format json --out .logleak-baseline.json`.
+Accepted findings go in `.logleakignore` (see [the example](examples/.logleakignore)):
+
+```text
+legacy-batch                       # a whole service
+*:request_id:*                     # a field everywhere
+qa-fixtures:customer.phone:phone   # one finding
+```
 
 ## What it detects
 
-| Type | Severity | Validation |
+| Type | Severity | How it is confirmed |
 |---|---|---|
-| Aadhaar | critical | Verhoeff checksum + context |
-| Card number | critical | Luhn + issuer range |
-| Bank account | critical | field name only |
-| Passport | critical | field name only |
-| PAN | high | holder-type letter |
-| UPI ID | high | PSP handle allow-list |
-| Phone (+91) | high | prefix / context; rejects placeholders like 9999999999 |
+| Aadhaar | critical | Verhoeff checksum, plus formatting or a nearby `aadhaar`/`uid` key or word |
+| Card number | critical | Luhn + issuer ranges (Visa, Mastercard, RuPay, Amex, Diners, JCB) |
+| CVV | critical | under a `cvv` / `cvc` / `security_code` key |
+| Bank account | critical | under an `account_number` / `acct_no` … key |
+| Passport | critical | under a `passport` key, `A1234567` shape |
+| PAN | high | `AAAAA9999A` with a valid holder-type letter |
+| Voter ID (EPIC) | high | under an `epic` / `voter_id` key, `ABC1234567` shape |
+| Driving licence | high | state code + RTO + year + 7 digits, or under a `dl_no` / `licence` key |
+| Date of birth | high | under a `dob` / `date_of_birth` key, date-shaped |
+| UPI ID | high | `handle@psp` with a PSP from an allow-list of 78 handles |
+| Phone (+91) | high | `+91`/`91`/`0` prefix or a phone-like key; rejects placeholders like 9999999999 |
 | GSTIN | medium | mod-36 checksum |
 | Email | medium | — |
+| Name | medium | under `customer_name`, `payer.name` …; a bare `name` key is medium or low confidence |
+| IP address | medium | opt-in with `--include-ip`; public IPv4 only |
+
+### Why it is accurate
+
+A regex alone flags every 12-digit request ID as an Aadhaar number (1 in 10 random 12-digit numbers
+pass the Verhoeff checksum). logleak layers three checks:
+
+- **Validation:** checksums, issuer ranges, allow-lists, state codes.
+- **Priority:** each span of text is claimed once. A GSTIN is not also a PAN, and `919845012345` is a phone, not an Aadhaar.
+- **Context:** numbers under `request_id`, `trace` or `order_id`, or inside URL paths, drop to *low*
+  confidence and are hidden by default. Keys and parent objects (`payer.name`) raise confidence.
+
+## Performance
+
+About 3 µs per log line per core. A one-pass feature check skips detectors that cannot match
+before any regex runs. Files and S3 objects are scanned in parallel (`--workers`, default: all cores).
 
 ## How it works
 
-See [DESIGN.md](DESIGN.md). In short: each line is parsed as JSON when possible (including JSON
-embedded in a string field), flattened to `field.path → value`, and run through the detectors.
-A one-pass feature check skips detectors that cannot match, so a typical log line costs about
-2.7 µs per core. Findings are grouped by `(service, field, type)`.
-
-## Roadmap
-
-- S3 / GCS, Loki and CloudWatch Logs sources
-- HTML report with per-service drill-down and trends across runs
-- Redaction middleware for Go `slog`, Python `logging` and Node `pino` from the same detectors
+See [DESIGN.md](DESIGN.md).
 
 ## License
 
