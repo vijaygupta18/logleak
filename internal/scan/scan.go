@@ -399,3 +399,6 @@ func join(path, k string) string {
 	}
 	return path + "." + k
 }
+
+// TypeOf converts a type name from a report back to a detect.Type.
+func TypeOf(s string) detect.Type { return detect.Type(s) }
