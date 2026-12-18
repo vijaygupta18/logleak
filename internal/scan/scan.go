@@ -67,14 +67,18 @@ type Origin struct {
 // Scanner aggregates findings. Not safe for concurrent use; use one per
 // goroutine and Merge them.
 type Scanner struct {
+	opts     detect.Options
 	det      *detect.Detector
 	findings map[Key]*Finding
 	Stats    Stats
 }
 
-// New returns a Scanner.
-func New() *Scanner {
-	return &Scanner{det: detect.New(), findings: map[Key]*Finding{}, Stats: Stats{Rejected: map[detect.Type]int64{}}}
+// New returns a Scanner with default detector options.
+func New() *Scanner { return NewWithOptions(detect.Options{}) }
+
+// NewWithOptions returns a Scanner whose detector uses o.
+func NewWithOptions(o detect.Options) *Scanner {
+	return &Scanner{opts: o, det: detect.NewWithOptions(o), findings: map[Key]*Finding{}, Stats: Stats{Rejected: map[detect.Type]int64{}}}
 }
 
 // Line processes one raw log line. JSON lines are parsed; anything else is text.
@@ -249,7 +253,7 @@ func (s *Scanner) Finish() {
 	for t, n := range s.det.Rejected() {
 		s.Stats.Rejected[t] += n
 	}
-	s.det = detect.New()
+	s.det = detect.NewWithOptions(s.opts)
 }
 
 // Findings sorted by severity, then by distinct values, then hits.
