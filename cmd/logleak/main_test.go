@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The sample logs have exactly eight planted leaks and a clean gateway full
+// The sample logs have exactly fourteen planted leaks and a clean gateway full
 // of decoy IDs. This is the end-to-end precision/recall check.
 func TestSampleLogsEndToEnd(t *testing.T) {
 	dir := t.TempDir()
@@ -39,18 +39,28 @@ func TestSampleLogsEndToEnd(t *testing.T) {
 	var got []string
 	for _, f := range rep.Findings {
 		got = append(got, f.Service+"|"+f.Field+"|"+f.Type)
-		if f.Confidence != "high" {
-			t.Errorf("%s/%s/%s: confidence %s", f.Service, f.Field, f.Type, f.Confidence)
+		wantConf := "high"
+		if f.Service == "kyc-service" && f.Field == "name" {
+			wantConf = "medium" // bare "name" key in text: no parent object to vouch for it
+		}
+		if f.Confidence != wantConf {
+			t.Errorf("%s/%s/%s: confidence %s, want %s", f.Service, f.Field, f.Type, f.Confidence, wantConf)
 		}
 	}
 	sort.Strings(got)
 	want := []string{
 		"kyc-service|(text)|aadhaar",
+		"kyc-service|dl_no|driving_licence",
+		"kyc-service|dob|date_of_birth",
+		"kyc-service|epic_no|voter_id",
+		"kyc-service|name|name",
 		"kyc-service|pan|pan",
 		"notification-worker|payload.to|email",
 		"notification-worker|payload.to|phone",
 		"payments-api|customer.phone|phone",
 		"payments-api|message:card_number|card",
+		"payments-api|message:cvv|cvv",
+		"payments-api|payer.name|name",
 		"payments-api|payer.vpa|upi_id",
 		"payouts|beneficiary.account_number|bank_account",
 	}

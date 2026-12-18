@@ -22,6 +22,7 @@ import (
 
 type person struct {
 	name, email, phone, aadhaar, pan, vpa, card, account string
+	dob, voter, dl                                       string
 }
 
 var (
@@ -74,6 +75,9 @@ func newPerson() person {
 		vpa:     fmt.Sprintf("%s%s@%s", fn, digits(2), handles[r.Intn(len(handles))]),
 		card:    card,
 		account: "5010" + digits(10),
+		dob:     fmt.Sprintf("%d-%02d-%02d", 1965+r.Intn(40), 1+r.Intn(12), 1+r.Intn(28)),
+		voter:   letters(3) + digits(7),
+		dl:      []string{"MH", "KA", "DL", "TN", "UP"}[r.Intn(5)] + fmt.Sprintf("%02d", 1+r.Intn(50)) + " " + fmt.Sprint(2005+r.Intn(18)) + digits(7),
 	}
 }
 
@@ -105,7 +109,7 @@ func main() {
 			switch r.Intn(10) {
 			case 0:
 				rec["level"] = "DEBUG"
-				rec["message"] = fmt.Sprintf("tokenize request card_number=%s exp=%02d/%d", spaced(p.card), 1+r.Intn(12), 27+r.Intn(5))
+				rec["message"] = fmt.Sprintf("tokenize request card_number=%s exp=%02d/%d cvv=%03d", spaced(p.card), 1+r.Intn(12), 27+r.Intn(5), r.Intn(1000))
 			case 1, 2:
 				rec["message"] = "collect request created"
 				rec["payer"] = map[string]any{"vpa": p.vpa, "name": p.name}
@@ -128,6 +132,8 @@ func main() {
 			case 0:
 				a := p.aadhaar
 				fmt.Fprintf(w, "%s ERROR [kyc-worker-%d] c.s.kyc.AadhaarVerifier - OTP verification failed for aadhaar %s %s %s, retrying (attempt %d)\n", t, r.Intn(8), a[:4], a[4:8], a[8:], 1+r.Intn(3))
+			case 2:
+				fmt.Fprintf(w, "%s INFO  [kyc-worker-%d] c.s.kyc.DocService - documents verified dl_no=%s dob=%s epic_no=%s\n", t, r.Intn(8), p.dl, p.dob, p.voter)
 			case 1:
 				fmt.Fprintf(w, "%s WARN  [kyc-worker-%d] c.s.kyc.PanService - name mismatch pan=%s name=%q score=0.%d\n", t, r.Intn(8), p.pan, p.name, r.Intn(99))
 			default:
@@ -168,8 +174,8 @@ func main() {
 	write(*out, "api-gateway-access.log", func(w io.Writer) {
 		for i := 0; i < *lines; i++ {
 			t := ts(30)
-			fmt.Fprintf(w, "%s 10.%d.%d.%d \"GET /v1/orders/%s HTTP/1.1\" 200 %d rt=0.%03d upstream=%d trace=%s epoch=%d\n",
-				t.Format(time.RFC3339), r.Intn(255), r.Intn(255), r.Intn(255), digits(12), r.Intn(9000), r.Intn(999), 8000+r.Intn(100), digits(16), t.UnixMilli())
+			fmt.Fprintf(w, "%s 10.%d.%d.%d \"GET /v1/orders/%s HTTP/1.1\" 200 %d rt=0.%03d upstream=%d trace=%s epoch=%d route_name=ListOrders build=v2.%d.%d\n",
+				t.Format(time.RFC3339), r.Intn(255), r.Intn(255), r.Intn(255), digits(12), r.Intn(9000), r.Intn(999), 8000+r.Intn(100), digits(16), t.UnixMilli(), r.Intn(20), r.Intn(20))
 		}
 	})
 }

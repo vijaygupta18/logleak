@@ -44,7 +44,7 @@ type options struct {
 	rulesAll                                   bool
 	failOn, minConf                            string
 	workers                                    int
-	noColor                                    bool
+	noColor, includeIP                         bool
 }
 
 func main() {
@@ -85,8 +85,9 @@ func newFlagSet(o *options) *flag.FlagSet {
 	fs.Int64Var(&o.limit, "limit", 0, "max lines per file / documents per index (0 = all lines, 100k docs)")
 	fs.StringVar(&o.format, "format", "text", "report format: text, md, json")
 	fs.StringVar(&o.out, "out", "", "write the report to this file instead of stdout")
-	fs.StringVar(&o.rulesFmt, "rules", "", "also generate redaction rules: otel or vector")
-	fs.StringVar(&o.rulesOut, "rules-out", "", "file for generated rules (default logleak-redact.{yaml,toml})")
+	fs.StringVar(&o.rulesFmt, "rules", "", "also generate redaction rules: "+strings.Join(rules.Formats, ", "))
+	fs.StringVar(&o.rulesOut, "rules-out", "", "file for generated rules (default logleak-redact.yaml/.toml/.conf, logleak_redact.py)")
+	fs.BoolVar(&o.includeIP, "include-ip", false, "also report public IPv4 addresses")
 	fs.BoolVar(&o.rulesAll, "rules-all", false, "generate rules for every type, not only the ones found")
 	fs.StringVar(&o.failOn, "fail-on", "", "exit 1 if a finding is at least this severe: medium, high, critical")
 	fs.StringVar(&o.minConf, "min-confidence", "medium", "hide findings below this confidence: low, medium, high")
@@ -144,8 +145,8 @@ func runScan(args []string) (int, error) {
 	if detect.ParseConfidence(o.minConf) == 0 {
 		return 2, fmt.Errorf("--min-confidence must be low, medium or high")
 	}
-	if o.rulesFmt != "" && o.rulesFmt != "otel" && o.rulesFmt != "vector" {
-		return 2, fmt.Errorf("--rules must be otel or vector")
+	if o.rulesFmt != "" && rules.DefaultFile[o.rulesFmt] == "" {
+		return 2, fmt.Errorf("--rules must be one of %s", strings.Join(rules.Formats, ", "))
 	}
 	if o.workers < 1 {
 		o.workers = 1
@@ -155,7 +156,8 @@ func runScan(args []string) (int, error) {
 	defer stop()
 
 	start := time.Now()
-	total := scan.New()
+	detOpts := detect.Options{IP: o.includeIP}
+	total := scan.NewWithOptions(detOpts)
 
 	if len(paths) > 0 {
 		files, err := source.ExpandPaths(paths)
@@ -163,13 +165,13 @@ func runScan(args []string) (int, error) {
 			return 2, err
 		}
 		total.Stats.Sources += len(files)
-		if err := scanFiles(ctx, files, o, total); err != nil {
+		if err := scanFiles(ctx, files, o, detOpts, total); err != nil {
 			return 2, err
 		}
 	}
 	if o.es != "" {
 		indexes := map[string]bool{}
-		s := scan.New()
+		s := scan.NewWithOptions(detOpts)
 		err := source.ScanElastic(ctx, source.ElasticConfig{
 			URL: o.es, Index: o.index, User: o.esUser, Password: o.esPass, APIKey: o.esAPIKey,
 			Since: o.since, Limit: o.limit, Insecure: o.insecure,
@@ -228,7 +230,7 @@ func runScan(args []string) (int, error) {
 	return 0, nil
 }
 
-func scanFiles(ctx context.Context, files []source.File, o *options, total *scan.Scanner) error {
+func scanFiles(ctx context.Context, files []source.File, o *options, detOpts detect.Options, total *scan.Scanner) error {
 	jobs := make(chan source.File)
 	var (
 		mu       sync.Mutex
@@ -239,7 +241,7 @@ func scanFiles(ctx context.Context, files []source.File, o *options, total *scan
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s := scan.New()
+			s := scan.NewWithOptions(detOpts)
 			for f := range jobs {
 				origin := scan.Origin{Source: f.Path, DefaultService: f.Service}
 				err := source.ReadLines(f.Path, o.limit, func(line []byte) { s.Line(origin, line) })
@@ -281,21 +283,23 @@ func writeRules(o *options, findings []*scan.Finding) error {
 	}
 	path := o.rulesOut
 	if path == "" {
-		path = map[string]string{"otel": "logleak-redact.yaml", "vector": "logleak-redact.toml"}[o.rulesFmt]
+		path = rules.DefaultFile[o.rulesFmt]
 	}
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if o.rulesFmt == "otel" {
-		rules.WriteOTel(f, plan)
-	} else {
-		rules.WriteVector(f, plan)
+	if err := rules.Write(f, o.rulesFmt, plan); err != nil {
+		return err
 	}
 	var types []string
+	seen := map[detect.Type]bool{}
 	for _, p := range plan.Patterns {
-		types = append(types, string(p.Type))
+		if !seen[p.Type] {
+			seen[p.Type] = true
+			types = append(types, string(p.Type))
+		}
 	}
 	if len(plan.Fields) > 0 {
 		types = append(types, fmt.Sprintf("%d field(s)", len(plan.Fields)))
