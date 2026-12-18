@@ -1,6 +1,9 @@
 package detect
 
-import "strings"
+import (
+	"net/netip"
+	"strings"
+)
 
 // Verhoeff tables, used by UIDAI for the Aadhaar check digit.
 var (
@@ -170,4 +173,26 @@ func onlyDigits(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// publicIPv4 reports whether s is a valid IPv4 address outside private,
+// loopback, link-local, CGNAT, multicast and documentation ranges.
+func publicIPv4(s string) bool {
+	a, err := netip.ParseAddr(s)
+	if err != nil || !a.Is4() {
+		return false
+	}
+	if a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
+		return false
+	}
+	b := a.As4()
+	switch {
+	case b[0] == 100 && b[1]&0xC0 == 64: // 100.64.0.0/10 CGNAT
+		return false
+	case b[0] == 192 && b[1] == 0 && b[2] == 2, b[0] == 198 && b[1] == 51 && b[2] == 100, b[0] == 203 && b[1] == 0 && b[2] == 113: // docs
+		return false
+	case b[0] == 0 || b[0] >= 240:
+		return false
+	}
+	return true
 }

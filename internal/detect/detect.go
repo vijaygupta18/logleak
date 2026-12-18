@@ -24,10 +24,18 @@ const (
 	UPI         Type = "upi_id"
 	Phone       Type = "phone"
 	Email       Type = "email"
+	// keyed types: recognised by the field or key they sit under
+	CVV            Type = "cvv"
+	DOB            Type = "date_of_birth"
+	VoterID        Type = "voter_id"
+	DrivingLicence Type = "driving_licence"
+	Name           Type = "name"
+	// opt-in
+	IPAddress Type = "ip_address"
 )
 
-// AllTypes in detection priority order.
-var AllTypes = []Type{Card, Aadhaar, GSTIN, PAN, BankAccount, Passport, Email, UPI, Phone}
+// AllTypes in report order.
+var AllTypes = []Type{Card, CVV, Aadhaar, BankAccount, Passport, PAN, VoterID, DrivingLicence, DOB, UPI, Phone, GSTIN, Email, Name, IPAddress}
 
 // Severity of a type if it leaks.
 type Severity int
@@ -65,9 +73,9 @@ func ParseSeverity(s string) Severity {
 // SeverityOf returns how bad it is for t to sit in logs.
 func SeverityOf(t Type) Severity {
 	switch t {
-	case Aadhaar, Card, BankAccount, Passport:
+	case Aadhaar, Card, CVV, BankAccount, Passport:
 		return SevCritical
-	case PAN, UPI, Phone:
+	case PAN, UPI, Phone, VoterID, DrivingLicence, DOB:
 		return SevHigh
 	default:
 		return SevMedium
@@ -123,8 +131,8 @@ type rule struct {
 	re  *regexp.Regexp
 	// boundary: characters that must NOT touch the match on either side.
 	alnumBoundary bool
-	// gate, if set, restricts the rule to fields whose name matches.
-	gate *regexp.Regexp
+	// optIn rules only run when enabled in Options.
+	optIn bool
 	// need is a cheap pre-check on whole-string features.
 	need func(f features) bool
 	// check validates the raw match and returns normalised value + confidence.
@@ -136,9 +144,10 @@ var (
 	aadhaarHint = regexp.MustCompile(`(?i)aadh?aa?r|\buid\b|uidai`)
 	phoneHint   = regexp.MustCompile(`(?i)phone|mobile|msisdn|contact|whats_?app|\bmob\b|^to$|recipient|receiver|\bsms\b|\botp\b`)
 	// idLike keys hold identifiers, not people: numbers in them are not PII.
-	idLike       = regexp.MustCompile(`(?i)(^|[._-])(ids?|uuid|guid|request|req|trace|span|order|txn|transaction|ref|reference|hash|nonce|seq|sequence|offset|ts|epoch|time|timestamp|upstream|port|pid|count|amount|latency|duration)([._-]?(id|no|num))?$|[a-z]Id$`)
-	accountGate  = regexp.MustCompile(`(?i)(^|[._-])(acc(oun)?t|bank_?acc(oun)?t)(_?(no|num|number))?$|account_?(no|num|number)`)
-	passportGate = regexp.MustCompile(`(?i)passport`)
+	idLike = regexp.MustCompile(`(?i)(^|[._-])(ids?|uuid|guid|request|req|trace|span|order|txn|transaction|ref|reference|hash|nonce|seq|sequence|offset|ts|epoch|time|timestamp|upstream|port|pid|count|amount|latency|duration)([._-]?(id|no|num))?$|[a-z]Id$`)
+	dlHint = regexp.MustCompile(`(?i)(^|[^a-z])dl([^a-z]|$)|licen[cs]e|driving`)
+	// Indian state / UT codes used as the first two letters of a driving licence.
+	dlStates = map[string]bool{}
 )
 
 // UPIHandles is the allow-list of UPI PSP handles (the part after '@').
@@ -156,6 +165,9 @@ func init() {
 		postbank dbs hsbc citi citigold sc indianbank allbank mahb psb ikwik
 		abfspay axisbiz ezeepay hdfcbankjd icicipay myicici pingpay`) {
 		UPIHandles[h] = true
+	}
+	for _, c := range strings.Fields(`AN AP AR AS BR CG CH DD DL DN GA GJ HP HR JH JK KA KL LA LD MH ML MN MP MZ NL OD OR PB PY RJ SK TN TR TS UK UA UP WB`) {
+		dlStates[c] = true
 	}
 }
 
@@ -226,25 +238,16 @@ var rules = []rule{
 		},
 	},
 	{
-		typ:  BankAccount,
-		need: func(f features) bool { return f.run >= 9 },
-		re:   regexp.MustCompile(`[0-9]{9,18}`),
-		gate: accountGate,
+		// Driving licence: state code + RTO + year of issue + 7 digits (MH14 20110062821).
+		typ:           DrivingLicence,
+		need:          func(f features) bool { return f.run >= 7 && f.upper },
+		re:            regexp.MustCompile(`[A-Z]{2}[0-9]{2}[ -]?(?:19|20)[0-9]{2}[0-9]{7}`),
+		alnumBoundary: true,
 		check: func(raw, _ string, _ byte) (string, Confidence, bool, bool) {
-			if boringDigits(raw) {
+			if !dlStates[raw[:2]] {
 				return "", 0, false, true
 			}
-			return raw, High, true, false
-		},
-	},
-	{
-		typ:           Passport,
-		need:          func(f features) bool { return f.run >= 7 && f.upper },
-		re:            regexp.MustCompile(`[A-PR-WY][1-9][0-9]{6}`),
-		alnumBoundary: true,
-		gate:          passportGate,
-		check: func(raw, _ string, _ byte) (string, Confidence, bool, bool) {
-			return raw, High, true, false
+			return strings.NewReplacer(" ", "", "-", "").Replace(raw), Medium, true, false
 		},
 	},
 	{
@@ -284,6 +287,18 @@ var rules = []rule{
 			return d, conf, true, false
 		},
 	},
+	{
+		typ:   IPAddress,
+		optIn: true,
+		need:  func(f features) bool { return f.dots >= 3 },
+		re:    regexp.MustCompile(`[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}`),
+		check: func(raw, _ string, _ byte) (string, Confidence, bool, bool) {
+			if !publicIPv4(raw) {
+				return "", 0, false, false
+			}
+			return raw, Medium, true, false
+		},
+	},
 }
 
 // Adjust refines a match's confidence using the key it was found under (the
@@ -312,6 +327,10 @@ func Adjust(m Match, key, before string) Confidence {
 		if m.Confidence < High && (phoneHint.MatchString(key) || phoneHint.MatchString(near)) {
 			return High
 		}
+	case DrivingLicence:
+		if m.Confidence < High && (dlHint.MatchString(key) || dlHint.MatchString(near)) {
+			return High
+		}
 	}
 	return m.Confidence
 }
@@ -322,13 +341,24 @@ func LastSegment(field string) string { return lastSegment(field) }
 // Detector finds personal data. It is not safe for concurrent use; create one
 // per goroutine.
 type Detector struct {
+	opts     Options
 	rejected map[Type]int64
 	claimed  [][2]int
 }
 
-// New returns a Detector.
-func New() *Detector {
-	return &Detector{rejected: map[Type]int64{}}
+// Options turn on opt-in detectors.
+type Options struct {
+	// IP reports public IPv4 addresses. Off by default: access logs are full
+	// of them, and whether they are personal data depends on the system.
+	IP bool
+}
+
+// New returns a Detector with default options.
+func New() *Detector { return NewWithOptions(Options{}) }
+
+// NewWithOptions returns a Detector.
+func NewWithOptions(o Options) *Detector {
+	return &Detector{opts: o, rejected: map[Type]int64{}}
 }
 
 // Rejected returns how many pattern matches per type failed validation.
@@ -338,18 +368,30 @@ func (d *Detector) Rejected() map[Type]int64 { return d.rejected }
 // of the field s came from; it is used for confidence and for field-gated
 // types such as bank account numbers.
 func (d *Detector) Find(field, s string) []Match {
-	f := scanFeatures(s)
-	if !f.at && f.run < 4 {
-		return nil
-	}
 	d.claimed = d.claimed[:0]
+	// 1. The field itself names the data: "customer_name", "dob", "cvv" ...
+	key := lastSegment(field)
+	if kt := keyedFor(strings.ReplaceAll(key, "-", "_")); kt != nil {
+		if m, ok := d.wholeValue(kt, field, s); ok {
+			return []Match{m}
+		}
+	}
+	f := scanFeatures(s)
 	var out []Match
+	// 2. key=value pairs in text: "name=\"Ravi Kumar\" dob=1990-01-02".
+	if f.kv && f.letters >= 3 && mayHaveKeyedPair(s) {
+		out = d.keyedInText(s, out)
+	}
+	if !f.at && f.run < 4 && !(d.opts.IP && f.dots >= 3) {
+		return out
+	}
+	// 3. Patterns with validators.
 	for i := range rules {
 		r := &rules[i]
-		if !r.need(f) {
+		if r.optIn && !d.opts.IP {
 			continue
 		}
-		if r.gate != nil && !r.gate.MatchString(lastSegment(field)) {
+		if !r.need(f) {
 			continue
 		}
 		for _, loc := range r.re.FindAllStringIndex(s, -1) {
@@ -393,6 +435,8 @@ func (d *Detector) boundaryOK(r *rule, s string, start, end int) bool {
 	switch r.typ {
 	case Email:
 		return true
+	case IPAddress:
+		return !isAlnum(prev) && !isAlnum(next) && prev != '.' && !(next == '.' && end+1 < len(s) && isDigit(s[end+1]))
 	case UPI:
 		// "x@okaxis.com" is an email, not a UPI ID.
 		return !isAlnum(next) && next != '.' && next != '-' && !isAlnum(prev) && prev != '.'
@@ -429,10 +473,13 @@ func (d *Detector) overlaps(start, end int) bool {
 // features are computed in one pass so most rules can be skipped without
 // running their regular expression.
 type features struct {
-	run    int  // longest run of consecutive digits
-	sepRun int  // longest run of digits allowing single ' ' or '-' separators
-	upper  bool // has an ASCII upper-case letter
-	at     bool // has '@'
+	run     int  // longest run of consecutive digits
+	sepRun  int  // longest run of digits allowing single ' ' or '-' separators
+	upper   bool // has an ASCII upper-case letter
+	at      bool // has '@'
+	kv      bool // has '=' or ':'
+	dots    int  // number of '.'
+	letters int  // number of ASCII letters (capped)
 }
 
 func scanFeatures(s string) features {
@@ -456,8 +503,15 @@ func scanFeatures(s string) features {
 			continue
 		case c >= 'A' && c <= 'Z':
 			f.upper = true
+			f.letters++
+		case c >= 'a' && c <= 'z':
+			f.letters++
 		case c == '@':
 			f.at = true
+		case c == '=' || c == ':':
+			f.kv = true
+		case c == '.':
+			f.dots++
 		}
 		run, sepRun = 0, 0
 	}
@@ -478,6 +532,24 @@ func Mask(t Type, v string) string {
 		return "XXX" + v[3:4] + "X" + "XXXX" + "X"
 	case GSTIN:
 		return v[:2] + "XXXXXXXXXXXX" + v[14:]
+	case Name:
+		// initials only: "ravi kumar" -> "R*** K***"
+		var parts []string
+		for _, w := range strings.Fields(v) {
+			parts = append(parts, strings.ToUpper(w[:1])+"***")
+		}
+		return strings.Join(parts, " ")
+	case DOB:
+		return "XX-XX-XXXX"
+	case CVV:
+		return "XXX"
+	case IPAddress:
+		if i := strings.IndexByte(v, '.'); i > 0 {
+			if j := strings.IndexByte(v[i+1:], '.'); j >= 0 {
+				return v[:i+1+j] + ".x.x"
+			}
+		}
+		return "x.x.x.x"
 	}
 	if len(v) <= 4 {
 		return strings.Repeat("X", len(v))
