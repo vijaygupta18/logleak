@@ -1,0 +1,48 @@
+name: logleak
+description: Find Indian personal data (Aadhaar, PAN, cards, UPI IDs, phones, names ...) in logs and fail the build on new leaks.
+author: Vijay Gupta
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  args:
+    description: Arguments for logleak, e.g. "scan ./test-logs --fail-on critical --baseline .logleak-baseline.json"
+    required: false
+    default: scan . --fail-on critical
+  version:
+    description: logleak version to use (e.g. 1.0.0), or "latest"
+    required: false
+    default: latest
+
+runs:
+  using: composite
+  steps:
+    - name: Install logleak
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS" in
+          Linux) os=linux ;;
+          macOS) os=darwin ;;
+          *) echo "logleak action supports Linux and macOS runners" >&2; exit 1 ;;
+        esac
+        arch=amd64
+        if [ "$RUNNER_ARCH" = "ARM64" ]; then arch=arm64; fi
+        if [ "$VERSION" = "latest" ]; then
+          url="https://github.com/vijaygupta18/logleak/releases/latest/download/logleak_${os}_${arch}.tar.gz"
+        else
+          url="https://github.com/vijaygupta18/logleak/releases/download/v${VERSION#v}/logleak_${os}_${arch}.tar.gz"
+        fi
+        mkdir -p "$RUNNER_TEMP/logleak"
+        curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/logleak" logleak
+        echo "$RUNNER_TEMP/logleak" >> "$GITHUB_PATH"
+    - name: Run logleak
+      shell: bash
+      env:
+        ARGS: ${{ inputs.args }}
+      run: |
+        read -ra args <<< "$ARGS"
+        logleak "${args[@]}"

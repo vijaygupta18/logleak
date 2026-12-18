@@ -1,0 +1,12 @@
+# Example ignore rules: service[:field[:type]], each part a glob.
+# Copy to .logleakignore in the directory you run logleak from.
+
+# A whole service whose logs are already masked upstream
+legacy-batch
+
+# IDs that happen to pass a checksum
+*:request_id:*
+*:trace:*
+
+# A field reviewed and accepted (synthetic test data)
+qa-fixtures:customer.phone:phone
